@@ -18,6 +18,8 @@ public class TimelineWebSocketStreaming : TimelineHttpStreaming
     private ClientWebSocket? socket;
     readonly Task<InstanceV2> instanceGetter;
     private const int receiveChunkSize = 512;
+    private static readonly TimeSpan reconnectDelay = TimeSpan.FromSeconds(1);
+    private volatile bool stopRequested;
 
     public TimelineWebSocketStreaming(StreamingType type, string? param, string instance, Task<InstanceV2> instanceGetter, string? accessToken)
         : this(type, param, instance, instanceGetter, accessToken, DefaultHttpClient.Instance) { }
@@ -68,49 +70,73 @@ public class TimelineWebSocketStreaming : TimelineHttpStreaming
                 throw new NotImplementedException();
         }
 
-        socket = new ClientWebSocket();
-        await socket.ConnectAsync(new Uri(url), CancellationToken.None);
+        stopRequested = false;
 
-        byte[] buffer = new byte[receiveChunkSize];
-        MemoryStream ms = new MemoryStream();
-        while (socket != null)
+        while (!stopRequested)
         {
+            var ws = new ClientWebSocket();
+            socket = ws;
             try
             {
-                var result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
-
-                ms.Write(buffer, 0, result.Count);
-
-                if (result.EndOfMessage)
+                await ws.ConnectAsync(new Uri(url), CancellationToken.None);
+                await ReceiveLoopAsync(ws);
+            }
+            catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or OperationCanceledException)
+            {
+                // Connection dropped (or aborted by Stop); fall through to the reconnect decision.
+            }
+            finally
+            {
+                if (ReferenceEquals(socket, ws))
                 {
-                    var messageStr = Encoding.UTF8.GetString(ms.ToArray());
+                    socket = null;
+                }
+                ws.Dispose();
+            }
+
+            if (stopRequested || !ReconnectStreamOnDisconnect)
+            {
+                break;
+            }
+
+            await Task.Delay(reconnectDelay);
+        }
+
+        this.Stop();
+    }
+
+    private async Task ReceiveLoopAsync(ClientWebSocket ws)
+    {
+        byte[] buffer = new byte[receiveChunkSize];
+        using var ms = new MemoryStream();
+        while (ws.State == WebSocketState.Open)
+        {
+            var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
+
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                break;
+            }
+
+            ms.Write(buffer, 0, result.Count);
+
+            if (result.EndOfMessage)
+            {
+                var messageStr = Encoding.UTF8.GetString(ms.ToArray());
 
 #if NET6_0_OR_GREATER
-                    var message = JsonSerializer.Deserialize(messageStr, TimelineMessageContext.Default.TimelineMessage);
+                var message = JsonSerializer.Deserialize(messageStr, TimelineMessageContext.Default.TimelineMessage);
 #else
 var message = JsonSerializer.Deserialize<TimelineMessage>(messageStr);
 #endif
-                    if (message != null)
-                    {
-                        SendEvent(message.Event, message.Payload);
-                    }
-
-                    ms.Dispose();
-                    ms = new MemoryStream();
-                }
-            }
-            catch (WebSocketException ex)
-            {
-                this.Stop();
-                if (ReconnectStreamOnDisconnect)
+                if (message != null)
                 {
-                    await this.Start();
+                    SendEvent(message.Event, message.Payload);
                 }
+
+                ms.SetLength(0);
             }
         }
-        ms.Dispose();
-
-        this.Stop();
     }
 
     internal class TimelineMessage
@@ -124,12 +150,12 @@ var message = JsonSerializer.Deserialize<TimelineMessage>(messageStr);
 
     public override void Stop()
     {
-        if (socket?.State == WebSocketState.Open)
-        {
-            socket.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
-            socket.Dispose();
-            socket = null;
-        }
+        stopRequested = true;
+
+        var s = socket;
+        socket = null;
+        // Abort unblocks a pending ReceiveAsync in any state; Start's finally disposes the socket.
+        s?.Abort();
 
         base.Stop();
     }
